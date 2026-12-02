@@ -536,3 +536,31 @@ table.lines tr.active td:first-child {
   outline: 2px dashed var(--accent);
   outline-offset: -4px;
 }
+
+/* ドリフト解析 */
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+#drift-table select {
+  padding: 1px 4px;
+  font-size: 12px;
+}
+
+#drift-table tr.spot td {
+  color: var(--series-2);
+  font-weight: 600;
+}
+
+#drift-table tr.excluded td {
+  color: var(--text-muted);
+}
+
+#drift-table td.text,
+#drift-table th.text,
+#drift-reference td.text,
+#drift-reference th.text {
+  text-align: left;
+}

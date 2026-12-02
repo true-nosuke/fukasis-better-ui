@@ -515,7 +515,7 @@
   // 画像からスペクトルを取り出す. fol は 0次光の位置 (画像の x 座標, px).
   // options は {bandWidth, bandCenter, cfa, noSensitivity} (どれも省略できる. 既定は 80 px, 0.5, 'GBRG', false).
   // noSensitivity が true なら感度校正をしない (sensitivity は使わないので null でよい).
-  // 返すのは {wavelength, intensity, fit, range}. intensity は最大値が 1 になるように正規化した相対強度.
+  // 返すのは {wavelength, intensity, fit, range, scale}. intensity は最大値が 1 になるように正規化した相対強度.
   // 出力できないときはエラーを投げる
   function extract(img, cal, sensitivity, fol, options) {
     const opts = options || {};
@@ -612,7 +612,8 @@
     if (wavelength.length === 0) throw new Error(noOutput);
     if (!(max > 0)) throw new Error('スペクトルの強度が 0 です');
     for (let i = 0; i < intensity.length; i++) intensity[i] /= max;
-    return { wavelength, intensity, fit: f, range };
+    // scale: 正規化で割った値. intensity × scale で正規化する前の強度に戻る (フレームどうしの明るさを比べるとき用)
+    return { wavelength, intensity, fit: f, range, scale: max };
   }
 
   // 感度校正をしなかったスペクトルの 1 行目 (観測の情報) に付ける印

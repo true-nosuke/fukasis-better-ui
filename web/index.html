@@ -15,6 +15,7 @@
         <button role="tab" data-tab="calib" data-i18n="tab.calib"></button>
         <button role="tab" data-tab="csv" data-i18n="tab.csv"></button>
         <button role="tab" data-tab="graph" data-i18n="tab.graph"></button>
+        <button role="tab" data-tab="drift" data-i18n="tab.drift"></button>
       </nav>
       <div class="top-actions">
         <button id="demo-btn" data-i18n="app.demo"></button>
@@ -303,12 +304,145 @@
           </div>
         </div>
       </section>
+      <!-- ============================================================ drift scan -->
+      <section id="tab-drift" class="panel" hidden>
+        <p class="lead" data-i18n="drift.lead"></p>
+        <div class="card">
+          <div class="grid2">
+            <label class="field">
+              <span data-i18n="drift.burstCsv"></span>
+              <input type="file" id="drift-csv-file" accept=".csv,text/csv" />
+              <span class="loaded" id="drift-csv-info"></span>
+            </label>
+            <div class="field-group">
+              <label class="field">
+                <span data-i18n="drift.images"></span>
+                <input type="file" id="drift-image-files" accept=".tif,.tiff" multiple />
+              </label>
+              <label class="field">
+                <span data-i18n="drift.folder"></span>
+                <input type="file" id="drift-folder" webkitdirectory multiple />
+              </label>
+              <span class="loaded" id="drift-image-info"></span>
+            </div>
+            <label class="field">
+              <span data-i18n="drift.calib"></span>
+              <input type="file" id="drift-calib-file" accept=".csv,text/csv" />
+              <span class="loaded" id="drift-calib-info"></span>
+            </label>
+            <label class="field">
+              <span data-i18n="drift.sensitivity"></span>
+              <input type="file" id="drift-sens-file" accept=".csv,text/csv" />
+              <span class="loaded" id="drift-sens-info"></span>
+              <label style="color: var(--text-primary); font-size: 14px"
+                ><input type="checkbox" id="drift-no-sens" /> <span data-i18n="drift.noSens"></span
+              ></label>
+            </label>
+            <label class="field">
+              <span data-i18n="drift.dark"></span>
+              <input type="file" id="drift-dark-file" accept=".tif,.tiff" />
+              <span class="loaded" id="drift-dark-info"></span>
+            </label>
+          </div>
+          <div id="drift-load-message"></div>
+        </div>
+
+        <div class="card" id="drift-work" hidden>
+          <h2 data-i18n="drift.params"></h2>
+          <p class="stats" id="drift-header"></p>
+          <div class="row">
+            <label
+              ><span data-i18n="drift.fol"></span> <input type="number" id="drift-fol" class="narrow" min="1" step="1"
+            /></label>
+            <button class="small" id="drift-auto-fol" data-i18n="common.autoFol"></button>
+            <label
+              ><span data-i18n="drift.declination"></span>
+              <input type="number" id="drift-dec" class="narrow" step="0.01" /> °</label
+            >
+            <button class="small" id="drift-auto-dec" data-i18n="drift.autoDec"></button>
+            <span class="note" id="drift-rate"></span>
+          </div>
+          <div class="row">
+            <label
+              ><span data-i18n="drift.slit"></span> <input type="number" id="drift-slit" class="narrow" min="0" step="any" value="20" />
+              ″</label
+            >
+            <label
+              ><span data-i18n="drift.tRef"></span>
+              <select id="drift-tref"></select
+            ></label>
+            <label
+              ><span data-i18n="drift.range"></span>
+              <input type="number" id="drift-min" class="narrow" step="1" value="450" /> –
+              <input type="number" id="drift-max" class="narrow" step="1" value="670" /> nm</label
+            >
+            <label
+              ><span data-i18n="drift.tPhot"></span>
+              <input type="number" id="drift-tphot" class="narrow" min="0" step="1" /> K</label
+            >
+          </div>
+          <div class="row">
+            <label
+              ><span data-i18n="drift.spotRatio"></span>
+              <input type="number" id="drift-spot-ratio" class="narrow" min="0" max="1" step="0.01" value="0.92"
+            /></label>
+            <label
+              ><span data-i18n="drift.baseline"></span>
+              <input type="number" id="drift-baseline" class="narrow" min="1" step="1" value="7"
+            /></label>
+            <label
+              ><span data-i18n="drift.photWindow"></span>
+              <input type="number" id="drift-phot-window" class="narrow" min="0" step="1" value="10"
+            /></label>
+            <label><input type="checkbox" id="drift-include-changed" /> <span data-i18n="drift.includeChanged"></span></label>
+          </div>
+          <div class="row" style="margin-top: 12px">
+            <button class="primary" id="drift-run" data-i18n="drift.run" disabled></button>
+            <span class="note" id="drift-progress"></span>
+          </div>
+          <div id="drift-message"></div>
+        </div>
+
+        <div class="card" id="drift-frames-card" hidden>
+          <h2 data-i18n="drift.seriesTitle"></h2>
+          <div id="drift-series-chart" class="chart compact"></div>
+          <p class="note" id="drift-series-note"></p>
+          <div class="row" style="margin-top: 8px">
+            <span class="note" data-i18n="drift.assign"></span>
+            <input type="number" id="drift-assign-from" class="narrow" min="1" step="1" /> –
+            <input type="number" id="drift-assign-to" class="narrow" min="1" step="1" />
+            <select id="drift-assign-class">
+              <option value="phot" data-i18n="drift.class.phot"></option>
+              <option value="spot" data-i18n="drift.class.spot"></option>
+              <option value="excluded" data-i18n="drift.class.excluded"></option>
+            </select>
+            <button class="small" id="drift-assign" data-i18n="drift.assignApply"></button>
+            <button class="small" id="drift-reclassify" data-i18n="drift.reclassify"></button>
+          </div>
+          <div class="table-wrap"><table id="drift-table"></table></div>
+        </div>
+
+        <div class="card" id="drift-result" hidden>
+          <h2 data-i18n="drift.result"></h2>
+          <div id="drift-result-message"></div>
+          <p class="stats" id="drift-stats"></p>
+          <div id="drift-ratio-chart" class="chart compact"></div>
+          <p class="note" data-i18n="drift.ratioNote"></p>
+          <div class="table-wrap"><table id="drift-reference"></table></div>
+          <p class="note" data-i18n="drift.caveats"></p>
+          <div class="row" style="margin-top: 10px">
+            <button id="drift-save" data-i18n="drift.save"></button>
+          </div>
+        </div>
+      </section>
     </main>
 
     <div id="toast" role="status"></div>
 
     <script src="js/core.js"></script>
     <script src="js/solar.js"></script>
+    <script src="js/burst.js"></script>
+    <script src="js/drift.js"></script>
     <script src="js/i18n.js"></script>
     <script src="js/chart.js"></script>
     <script src="js/viewer.js"></script>

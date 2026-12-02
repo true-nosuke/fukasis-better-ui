@@ -22,7 +22,11 @@
     return Math.abs(xs[lo] - x) <= Math.abs(xs[hi] - x) ? lo : hi;
   }
 
-  function create(container) {
+  // options (省略できる): {xLabel, yLabel, tooltipX(x)}. 軸の名前とポインタの表示を, 波長以外の量に変えるとき用.
+  // 系列には {points: true} (点を打つ) と {line: false} (線を引かない) を付けられる
+  function create(container, options) {
+    const opts = options || {};
+    const label = (key) => (typeof opts[key] === 'function' ? opts[key]() : opts[key]);
     const legend = document.createElement('div');
     legend.className = 'chart-legend';
     const canvas = document.createElement('canvas');
@@ -146,12 +150,12 @@
       // 軸の名前
       ctx.fillStyle = secondary;
       ctx.font = '12px system-ui, sans-serif';
-      ctx.fillText(window.I18n.t('chart.x'), plot.x + plot.w / 2, H - 16);
+      ctx.fillText(label('xLabel') || window.I18n.t('chart.x'), plot.x + plot.w / 2, H - 16);
       ctx.save();
       ctx.translate(14, plot.y + plot.h / 2);
       ctx.rotate(-Math.PI / 2);
       ctx.textBaseline = 'middle';
-      ctx.fillText(window.I18n.t('chart.y'), 0, 0);
+      ctx.fillText(label('yLabel') || window.I18n.t('chart.y'), 0, 0);
       ctx.restore();
 
       ctx.save();
@@ -188,12 +192,22 @@
       ctx.lineCap = 'round';
       for (const s of series) {
         ctx.strokeStyle = colorOf(s);
-        ctx.beginPath();
-        for (let i = 0; i < s.x.length; i++) {
-          if (i === 0) ctx.moveTo(sx(s.x[i]), sy(s.y[i]));
-          else ctx.lineTo(sx(s.x[i]), sy(s.y[i]));
+        if (s.line !== false) {
+          ctx.beginPath();
+          for (let i = 0; i < s.x.length; i++) {
+            if (i === 0) ctx.moveTo(sx(s.x[i]), sy(s.y[i]));
+            else ctx.lineTo(sx(s.x[i]), sy(s.y[i]));
+          }
+          ctx.stroke();
         }
-        ctx.stroke();
+        if (s.points) {
+          ctx.fillStyle = colorOf(s);
+          for (let i = 0; i < s.x.length; i++) {
+            ctx.beginPath();
+            ctx.arc(sx(s.x[i]), sy(s.y[i]), 3.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
       }
 
       // ポインタの位置
@@ -243,7 +257,7 @@
       tooltip.textContent = '';
       const head = document.createElement('div');
       head.className = 'x';
-      head.textContent = window.I18n.t('chart.wavelength', hoverX.toFixed(2));
+      head.textContent = opts.tooltipX ? opts.tooltipX(hoverX) : window.I18n.t('chart.wavelength', hoverX.toFixed(2));
       tooltip.append(head);
       for (const s of series) {
         const i = pointNear(s, hoverX);

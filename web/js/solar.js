@@ -370,6 +370,7 @@
     DEFAULTS,
     MASKS,
     planckShape,
+    isMasked,
     fitPlanck,
     savitzkyGolayCoefficients,
     wienPeak,

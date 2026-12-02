@@ -103,7 +103,7 @@
 
   // ---------------------------------------------------------------- タブ
 
-  const tabs = ['dark', 'calib', 'csv', 'graph'];
+  const tabs = ['dark', 'calib', 'csv', 'graph', 'drift'];
   const redrawers = {}; // タブを開いたときに描き直すもの (隠れている間は大きさが 0 で描けない)
 
   function showTab(name) {
@@ -1056,6 +1056,582 @@
     download(solarResult.info.source + '_temperature.csv', solar.toCsv(solarResult.result, solarResult.info), 'text/csv');
   });
 
+  // ---------------------------------------------------------------- ドリフト走査の解析 (drift タブ)
+
+  const burst = window.FukasisBurst;
+  const driftLib = window.FukasisDrift;
+  const drift = {
+    record: null, // {parsed, name, issues}
+    files: [], // {file, path}. 画像 (tif)
+    metaFiles: new Map(), // フレーム名 → metadata.csv の File (フォルダごと選んだとき)
+    calibration: null, // {t, c, name}
+    sensitivity: null, // {parsed, name}
+    darkFrame: null, // {img, name}
+    fol: null,
+    spectra: [], // フレームごと {wavelength, intensity} (正規化していない強度) か null
+    errors: [], // フレームごとの取り出せなかった理由
+    classes: [], // 'phot' | 'spot' | 'excluded'
+    reasons: [], // 自動の分類で除外した理由
+    values: [], // 積算強度 (中央値 = 1 にしたもの)
+    x: [], // 位置 (″)
+    result: null,
+    running: false,
+    progressDone: '', // 取り出しが終わったときの表示
+  };
+  const driftSeriesChart = window.FukasisChart.create($('drift-series-chart'), {
+    xLabel: () => t('drift.seriesX'),
+    yLabel: () => t('drift.seriesY'),
+    tooltipX: (x) => t('drift.seriesTooltip', x.toFixed(1)),
+  });
+  const driftRatioChart = window.FukasisChart.create($('drift-ratio-chart'), { yLabel: () => t('drift.ratioY') });
+
+  const driftNumber = (id) => {
+    const v = $(id).value.trim();
+    return v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+  };
+  const driftCal = () => drift.calibration || (csv.calibration ? Object.assign({}, csv.calibration, { fromCsv: true }) : null);
+  const driftSens = () => drift.sensitivity || (csv.sensitivity ? { parsed: csv.sensitivity.parsed, name: csv.sensitivity.name, fromCsv: true } : null);
+  const driftFrames = () => (drift.record ? drift.record.parsed.frames : []);
+
+  // フレームごとの画像 (File) と metadata.csv
+  function driftImageOf(i) {
+    const frame = driftFrames()[i];
+    if (!frame) return null;
+    const names = driftFrames().map((f) => f.name);
+    const hit = drift.files.find((f) => burst.frameNameOf(f.path, names) === frame.name);
+    return hit ? hit.file : null;
+  }
+
+  // 条件のチェックで, 既定では除外するフレーム
+  function driftChanged(i) {
+    if (!drift.record) return false;
+    const frame = driftFrames()[i];
+    return drift.record.issues.some((x) => x.frame === frame.frame && x.code !== 'noTime');
+  }
+  function driftSkip(i) {
+    const frame = driftFrames()[i];
+    if (frame.tMidS === null || !drift.spectra[i]) return true;
+    return driftChanged(i) && !$('drift-include-changed').checked;
+  }
+
+  function driftOptions() {
+    return {
+      minNm: driftNumber('drift-min') ?? driftLib.DEFAULTS.minNm,
+      maxNm: driftNumber('drift-max') ?? driftLib.DEFAULTS.maxNm,
+      spotRatio: driftNumber('drift-spot-ratio') ?? driftLib.DEFAULTS.spotRatio,
+      baselineHalf: Math.max(1, Math.round(driftNumber('drift-baseline') ?? driftLib.DEFAULTS.baselineHalf)),
+      photWindow: Math.max(0, Math.round(driftNumber('drift-phot-window') ?? driftLib.DEFAULTS.photWindow)),
+      slitArcsec: driftNumber('drift-slit') ?? driftLib.DEFAULTS.slitArcsec,
+    };
+  }
+
+  function driftRate() {
+    const dec = driftNumber('drift-dec');
+    return dec === null ? null : driftLib.driftRate(dec);
+  }
+
+  function setDriftDeclinationFromDate() {
+    const h = drift.record && drift.record.parsed.header;
+    if (!h || h.t0Ms === null) return;
+    $('drift-dec').value = driftLib.solarDeclination(h.t0Ms).toFixed(2);
+  }
+
+  function setDriftRecord(text, name) {
+    let parsed;
+    try {
+      parsed = burst.parse(text);
+    } catch (e) {
+      toast(t('common.readError', name, t('drift.error.' + (e.code || 'other'), e.detail || e.message)));
+      return;
+    }
+    drift.record = { parsed, name, issues: burst.checkConditions(parsed) };
+    drift.spectra = [];
+    drift.errors = [];
+    drift.classes = [];
+    drift.result = null;
+    setDriftDeclinationFromDate();
+    const select = $('drift-tref');
+    select.textContent = '';
+    const first = document.createElement('option');
+    first.value = '';
+    first.dataset.i18n = 'drift.tRefFirst';
+    first.textContent = t('drift.tRefFirst');
+    select.append(first);
+    parsed.frames.forEach((f, i) => {
+      const option = document.createElement('option');
+      option.value = String(i);
+      option.textContent = f.frame + ' (' + f.name + ')';
+      select.append(option);
+    });
+    refreshDrift();
+    guessDriftFol();
+  }
+
+  // 1 枚目の画像から 0次光の位置を推定する (まだ決まっていないときだけ)
+  async function guessDriftFol(force) {
+    if (drift.fol !== null && !force) return;
+    const index = driftFrames().findIndex((_, i) => driftImageOf(i));
+    if (index < 0) return;
+    try {
+      const img = await loadTiffFile(driftImageOf(index));
+      drift.fol = core.guessZerothOrder(core.smoothProfile(core.bandProfile(img)));
+    } catch (e) {
+      toast(t('common.readError', driftImageOf(index).name, e.message));
+    }
+    refreshDrift();
+  }
+
+  function addDriftFiles(files) {
+    for (const file of files) {
+      const path = file.webkitRelativePath || file.name;
+      if (/\.tiff?$/i.test(file.name)) {
+        if (!drift.files.some((f) => f.path === path)) drift.files.push({ file, path });
+      } else if (/^metadata\.csv$/i.test(file.name)) {
+        const parts = path.split(/[\\/]/);
+        if (parts.length >= 2) drift.metaFiles.set(parts[parts.length - 2], file);
+      } else if (/(^|[\\/])burst[\\/][^\\/]+\.csv$/i.test(path) && !drift.record) {
+        // フォルダごと選んで, 中に撮影記録があればそれも読む
+        file.text().then((text) => setDriftRecord(text, file.name));
+      }
+    }
+    drift.result = null;
+    refreshDrift();
+    guessDriftFol();
+  }
+
+  function refreshDrift() {
+    const record = drift.record;
+    const frames = driftFrames();
+    $('drift-csv-info').textContent = record
+      ? t('drift.csvInfo', record.name, frames.length, record.parsed.end ? record.parsed.end.text : '—')
+      : '';
+    const matched = frames.filter((_, i) => driftImageOf(i)).length;
+    const names = frames.map((f) => f.name);
+    const unmatched = record ? drift.files.filter((f) => burst.frameNameOf(f.path, names) === null).length : 0;
+    const imageInfo = [];
+    if (record && drift.files.length) imageInfo.push(t('drift.imageInfo', matched, frames.length));
+    else if (drift.files.length) imageInfo.push(drift.files.length + ' tif');
+    if (unmatched) imageInfo.push(t('drift.unmatched', unmatched));
+    $('drift-image-info').textContent = imageInfo.join(' / ');
+    const cal = driftCal();
+    $('drift-calib-info').textContent = cal
+      ? cal.fromCsv
+        ? t('drift.fromCsvTab', t('csv.calibInfo', cal.name, cal.t.length))
+        : t('csv.calibInfo', cal.name, cal.t.length)
+      : '';
+    const noSens = $('drift-no-sens').checked;
+    const sens = driftSens();
+    $('drift-sens-file').disabled = noSens;
+    $('drift-sens-info').textContent = noSens
+      ? t('csv.noSensInfo')
+      : sens
+        ? sens.fromCsv
+          ? t('drift.fromCsvTab', sens.name)
+          : t('csv.sensInfo', sens.name, sens.parsed.wavelength.length)
+        : '';
+    $('drift-dark-info').textContent = loadedText(drift.darkFrame);
+
+    // 読み込みの注意
+    const loadMessages = [];
+    if (record) {
+      for (const issue of record.issues) {
+        const label = issue.frame + ' (' + issue.name + ')';
+        const fmt = (v) => (typeof v === 'number' ? core.fmtG(v) : v);
+        loadMessages.push(t('drift.warn.' + issue.code, label, fmt(issue.value), fmt(issue.expected)));
+      }
+      const end = record.parsed.end;
+      if (end && end.status && end.status !== 'completed') loadMessages.push(t('drift.warn.endStatus', end.text));
+      if (drift.files.length) {
+        const missing = frames.filter((_, i) => !driftImageOf(i)).map((f) => f.frame);
+        if (missing.length) loadMessages.push(t('drift.imageMissing', missing.join(', ')));
+      }
+    }
+    setMessages($('drift-load-message'), 'warning', loadMessages);
+
+    $('drift-work').hidden = !record;
+    if (record) {
+      const h = record.parsed.header;
+      const dash = (v) => (v === null || v === undefined ? '—' : v);
+      $('drift-header').textContent = t(
+        'drift.header',
+        dash(h.name),
+        dash(h.t0),
+        dash(h.intervalS),
+        dash(h.frames),
+        dash(h.iso),
+        dash(h.fd),
+        dash(h.exposureMs),
+        dash(h.timestamp)
+      );
+      const folInput = $('drift-fol');
+      if (document.activeElement !== folInput) folInput.value = drift.fol === null ? '' : String(drift.fol);
+      const v = driftRate();
+      const diameter = driftLib.solarDiameterArcsec(h.t0Ms !== null ? h.t0Ms : Date.now());
+      $('drift-rate').textContent = v ? t('drift.rate', v.toFixed(2), Math.round(diameter), Math.round(diameter / v)) : '';
+    }
+    const missing = [];
+    if (!record) missing.push(t('drift.missingCsv'));
+    if (!matched) missing.push(t('drift.missingImages'));
+    if (!cal) missing.push(t('drift.missingCalib'));
+    if (!sens && !noSens) missing.push(t('drift.missingSens'));
+    if (drift.fol === null) missing.push(t('drift.missingFol'));
+    $('drift-run').disabled = missing.length > 0 || drift.running;
+    if (!drift.running) $('drift-progress').textContent = missing.length ? t('drift.missing', missing.join(', ')) : drift.progressDone;
+
+    const extracted = drift.spectra.some(Boolean);
+    $('drift-frames-card').hidden = !extracted;
+    if (!extracted) $('drift-result').hidden = true;
+    if (extracted) renderDriftFrames();
+  }
+
+  // 画像を 1 枚ずつ読んでスペクトルにする (読んだ画像はすぐ捨てる. 1 枚 50 MB 前後あるため)
+  async function runDriftExtract() {
+    const frames = driftFrames();
+    const cal = driftCal();
+    const noSensitivity = $('drift-no-sens').checked;
+    const sens = noSensitivity ? null : driftSens().parsed;
+    drift.running = true;
+    drift.spectra = new Array(frames.length).fill(null);
+    drift.errors = new Array(frames.length).fill(null);
+    drift.result = null;
+    refreshDrift();
+    const messages = [];
+    const targets = frames.map((_, i) => i).filter((i) => driftImageOf(i));
+    let done = 0;
+    for (const i of targets) {
+      $('drift-progress').textContent = t('drift.progress', done + 1, targets.length);
+      // 画面を描き直す暇を作る
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      try {
+        let img = await loadTiffFile(driftImageOf(i));
+        if (drift.darkFrame) img = core.subtract(img, drift.darkFrame.img);
+        let cfa;
+        const meta = drift.metaFiles.get(frames[i].name);
+        if (meta) cfa = core.cfaFromMetadata((await meta.text()).split(/\r?\n/)[0]) || undefined;
+        const spectrum = core.extract(img, cal, sens, drift.fol, { cfa, noSensitivity });
+        // 正規化 (最大値 1) を戻して, フレームどうしの明るさを比べられるようにする
+        drift.spectra[i] = { wavelength: spectrum.wavelength, intensity: spectrum.intensity.map((v) => v * spectrum.scale) };
+      } catch (e) {
+        drift.errors[i] = e.message;
+        messages.push(t('drift.warn.frameError', frames[i].frame + ' (' + frames[i].name + ')', e.message));
+      }
+      done++;
+    }
+    drift.running = false;
+    drift.progressDone = t('drift.progressDone', drift.spectra.filter(Boolean).length);
+    setMessages($('drift-message'), 'warning', messages);
+    classifyDrift();
+  }
+
+  function computeDriftSeries() {
+    const o = driftOptions();
+    const frames = driftFrames();
+    const raw = drift.spectra.map((s) => driftLib.integratedIntensity(s, o.minNm, o.maxNm));
+    const m = driftLib.median(raw.filter((v, i) => !driftSkip(i)));
+    drift.values = raw.map((v) => (Number.isFinite(m) && m > 0 ? v / m : v));
+    const v = driftRate() ?? driftLib.driftRate(driftLib.solarDeclination(Date.now()));
+    const ref = $('drift-tref').value;
+    const tRef = ref === '' ? null : frames[Number(ref)].tMidS;
+    drift.x = driftLib.positions(
+      frames.map((f) => f.tMidS),
+      v,
+      tRef
+    );
+  }
+
+  function classifyDrift() {
+    computeDriftSeries();
+    const skip = driftFrames().map((_, i) => driftSkip(i));
+    const c = driftLib.classify(drift.values, skip, driftOptions());
+    drift.classes = c.classes;
+    drift.reasons = c.reasons;
+    runDriftAnalysis();
+  }
+
+  function runDriftAnalysis() {
+    computeDriftSeries();
+    const o = driftOptions();
+    const tPhot = driftNumber('drift-tphot');
+    const classes = drift.classes.map((c, i) => (driftFrames()[i].tMidS === null || !drift.spectra[i] ? 'excluded' : c));
+    const messages = [];
+    try {
+      drift.result = driftLib.analyze(
+        drift.spectra,
+        classes,
+        Object.assign({}, o, { tPhot: tPhot !== null && tPhot > 0 ? tPhot : undefined, photUsable: !$('drift-no-sens').checked })
+      );
+    } catch (e) {
+      drift.result = null;
+      messages.push(t('drift.error.' + (e.code || 'other'), e.detail || e.message));
+    }
+    setMessages($('drift-result-message'), drift.result ? 'warning' : 'error', messages);
+    refreshDrift();
+    renderDriftResult();
+  }
+
+  function driftOrder() {
+    return driftFrames()
+      .map((_, i) => i)
+      .filter((i) => Number.isFinite(drift.x[i]) && drift.spectra[i])
+      .sort((a, b) => drift.x[a] - drift.x[b]);
+  }
+
+  function renderDriftFrames() {
+    const frames = driftFrames();
+    const order = driftOrder();
+    const gaps = driftLib.coverageGaps(drift.x, order, driftOptions().slitArcsec);
+    const pick = (cls) => order.filter((i) => drift.classes[i] === cls);
+    const series = [
+      { name: t('drift.seriesIntensity'), x: order.map((i) => drift.x[i]), y: order.map((i) => drift.values[i]), colorIndex: 0, points: true },
+    ];
+    const spots = pick('spot');
+    if (spots.length) series.push({ name: t('drift.seriesSpot'), x: spots.map((i) => drift.x[i]), y: spots.map((i) => drift.values[i]), colorIndex: 1, points: true, line: false });
+    const excluded = pick('excluded');
+    if (excluded.length) {
+      series.push({ name: t('drift.seriesExcluded'), x: excluded.map((i) => drift.x[i]), y: excluded.map((i) => drift.values[i]), colorIndex: 2, points: true, line: false });
+    }
+    driftSeriesChart.setSeries(series);
+    // 隙間が多いときは文字が並びすぎるので, 線だけにする
+    const gapLabel = gaps.length <= 8 ? t('drift.gapLabel') : '';
+    driftSeriesChart.setReferenceLines(gaps.map((g) => ({ nm: (drift.x[g.from] + drift.x[g.to]) / 2, label: gapLabel })));
+    const notes = [t('drift.seriesNote')];
+    if (gaps.length) notes.push(t('drift.warn.gaps', driftOptions().slitArcsec, gaps.length));
+    $('drift-series-note').textContent = notes.join(' ');
+
+    // フレームの表
+    const table = $('drift-table');
+    table.textContent = '';
+    const head = table.insertRow();
+    for (const key of ['frame', 'name', 'tMid', 'dtPrev', 'x', 'intensity', 'class', 'note']) {
+      const th = document.createElement('th');
+      th.textContent = t('drift.col.' + key);
+      if (key === 'name' || key === 'class' || key === 'note') th.className = 'text';
+      head.append(th);
+    }
+    const r = drift.result;
+    const photUsed = new Set(r ? r.photIndices : []);
+    const perFrame = new Map(r ? r.perFrame.map((p) => [p.index, p.fit]) : []);
+    frames.forEach((f, i) => {
+      const tr = table.insertRow();
+      tr.className = drift.classes[i] || 'excluded';
+      const cell = (text, cls) => {
+        const td = tr.insertCell();
+        td.textContent = text;
+        if (cls) td.className = cls;
+        return td;
+      };
+      cell(f.frame);
+      cell(f.name, 'text');
+      cell(f.tMidS === null ? '' : f.tMidS.toFixed(3));
+      cell(f.dtPrevS === null ? '' : f.dtPrevS.toFixed(3));
+      cell(Number.isFinite(drift.x[i]) ? drift.x[i].toFixed(1) : '');
+      cell(Number.isFinite(drift.values[i]) ? drift.values[i].toFixed(4) : '');
+      const classCell = cell('', 'text');
+      const usable = drift.spectra[i] && f.tMidS !== null;
+      if (usable) {
+        const select = document.createElement('select');
+        for (const c of ['phot', 'spot', 'excluded']) {
+          const option = document.createElement('option');
+          option.value = c;
+          option.textContent = t('drift.class.' + c);
+          select.append(option);
+        }
+        select.value = drift.classes[i] || 'excluded';
+        select.addEventListener('change', () => {
+          drift.classes[i] = select.value;
+          runDriftAnalysis();
+        });
+        classCell.append(select);
+      } else {
+        classCell.textContent = t('drift.class.excluded');
+      }
+      const notes = [];
+      if (!driftImageOf(i)) notes.push(t('drift.note.missing'));
+      else if (drift.errors[i]) notes.push(t('drift.note.error'));
+      if (f.tMidS === null) notes.push(t('drift.note.noTime'));
+      if (driftChanged(i)) notes.push(t('drift.note.changed'));
+      if (drift.reasons[i] === 'offDisk' && drift.classes[i] === 'excluded') notes.push(t('drift.note.offDisk'));
+      if (photUsed.has(i)) notes.push(t('drift.note.photUsed'));
+      const fit = perFrame.get(i);
+      if (fit) notes.push(t('drift.note.spotT', kelvin(fit.temperature)));
+      cell(notes.join(', '), 'text');
+    });
+  }
+
+  function renderDriftResult() {
+    const r = drift.result;
+    $('drift-result').hidden = !r && !$('drift-result-message').childElementCount;
+    if (!r) {
+      $('drift-stats').textContent = '';
+      driftRatioChart.setSeries([]);
+      $('drift-reference').textContent = '';
+      return;
+    }
+    const warnings = [];
+    for (const w of r.warnings) {
+      if (w.code === 'tPhotFallback') {
+        // 理由は drift.js の符号 (noSensitivity, boundary) か solar.js の符号 (tooFewPoints など) かエラー文
+        const code = String(w.detail || '');
+        const known = (key) => t(key, '') !== key;
+        const reason = known('drift.tPhotReason.' + code)
+          ? t('drift.tPhotReason.' + code)
+          : known('solar.error.' + code)
+            ? t('solar.error.' + code, '—')
+            : code;
+        warnings.push(t('drift.warn.tPhotFallback', reason));
+      } else if (w.code === 'tPhotOff') warnings.push(t('drift.warn.tPhotOff', kelvin(w.detail)));
+      else if (w.code === 'boundary') warnings.push(t('drift.warn.boundary', w.detail));
+    }
+    setMessages($('drift-result-message'), 'warning', warnings);
+    const photLabel = t(
+      r.tPhotSource === 'measured' ? 'drift.resultPhotMeasured' : r.tPhotSource === 'manual' ? 'drift.resultPhotManual' : 'drift.resultPhotFallback'
+    );
+    const perFrame = r.perFrame.filter((p) => p.fit).map((p) => driftFrames()[p.index].frame + ': ' + kelvin(p.fit.temperature) + ' K');
+    $('drift-stats').textContent = [
+      t('drift.resultSpot', kelvin(r.fit.temperature), kelvin(r.fit.sigma), r.fit.scale.toFixed(3), r.fit.rms.toPrecision(3), r.fit.n),
+      t('drift.resultFixed', kelvin(r.fitFixed.temperature), r.fitFixed.rms.toPrecision(3)),
+      t('drift.resultPhot', kelvin(r.tPhot), photLabel),
+      t('drift.resultFrames', r.photIndices.length, r.spotIndices.length),
+      perFrame.length > 1 ? t('drift.resultPerFrame', perFrame.join(', ')) : null,
+      t('drift.resultMixing'),
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const x = r.ratio.x;
+    driftRatioChart.setSeries([
+      { name: t('drift.seriesRatio'), x, y: r.ratio.y, colorIndex: 0 },
+      { name: t('drift.seriesRatioFit', kelvin(r.fit.temperature), r.fit.scale.toFixed(3)), x, y: x.map(r.model), colorIndex: 1 },
+      { name: t('drift.seriesRatioFixed', kelvin(r.fitFixed.temperature)), x, y: x.map(r.modelFixed), colorIndex: 2 },
+    ]);
+    driftRatioChart.setReferenceLines(r.ratio.masks.map((m) => ({ nm: m.nm, label: m.label })));
+
+    // 参照表 (500 / 600 / 650 nm)
+    const table = $('drift-reference');
+    table.textContent = '';
+    const head = table.insertRow();
+    const th = (text, cls) => {
+      const el = document.createElement('th');
+      el.textContent = text;
+      if (cls) el.className = cls;
+      head.append(el);
+    };
+    th(t('drift.refHead', kelvin(r.tPhot)), 'text');
+    r.options.referenceNm.forEach((nm) => th(nm + ' nm'));
+    const row = (label, values, strong) => {
+      const tr = table.insertRow();
+      const first = tr.insertCell();
+      first.className = 'text';
+      first.textContent = label;
+      for (const v of values) {
+        const td = tr.insertCell();
+        td.textContent = Number.isFinite(v) ? v.toFixed(3) : '—';
+        if (strong) td.style.fontWeight = '600';
+      }
+    };
+    row(t('drift.refMeasured'), r.referenceMeasured, true);
+    for (const ref of r.reference) row(ref.T.toLocaleString('en-US') + ' K', ref.r);
+  }
+
+  onFile(
+    $('drift-csv-file'),
+    (file) => file.text(),
+    (text, name) => setDriftRecord(text, name)
+  );
+  $('drift-image-files').addEventListener('change', () => {
+    addDriftFiles(Array.from($('drift-image-files').files));
+    $('drift-image-files').value = '';
+  });
+  $('drift-folder').addEventListener('change', () => {
+    addDriftFiles(Array.from($('drift-folder').files));
+    $('drift-folder').value = '';
+  });
+  onFile(
+    $('drift-calib-file'),
+    (file) => file.text(),
+    (text, name) => {
+      drift.calibration = Object.assign({ name }, core.parseCalibration(text));
+      refreshDrift();
+    }
+  );
+  onFile(
+    $('drift-sens-file'),
+    (file) => file.text(),
+    (text, name) => {
+      drift.sensitivity = { parsed: core.parseSensitivity(text), name };
+      refreshDrift();
+    }
+  );
+  onFile($('drift-dark-file'), loadTiffFile, (img, name) => {
+    drift.darkFrame = { img, name };
+    refreshDrift();
+  });
+  $('drift-no-sens').addEventListener('change', refreshDrift);
+  $('drift-fol').addEventListener('input', () => {
+    const v = $('drift-fol').value;
+    drift.fol = v === '' ? null : Math.round(Number(v));
+    refreshDrift();
+  });
+  $('drift-auto-fol').addEventListener('click', () => guessDriftFol(true));
+  $('drift-auto-dec').addEventListener('click', () => {
+    setDriftDeclinationFromDate();
+    if (drift.classes.length) runDriftAnalysis();
+    else refreshDrift();
+  });
+  // 位置や波長の範囲を変えたら描き直す (分類はそのまま)
+  for (const id of ['drift-dec', 'drift-slit', 'drift-tref', 'drift-min', 'drift-max', 'drift-tphot', 'drift-phot-window']) {
+    $(id).addEventListener('change', () => {
+      if (drift.classes.length) runDriftAnalysis();
+      else refreshDrift();
+    });
+  }
+  // 分類の決め方を変えたら分け直す
+  for (const id of ['drift-spot-ratio', 'drift-baseline', 'drift-include-changed']) {
+    $(id).addEventListener('change', () => {
+      if (drift.spectra.some(Boolean)) classifyDrift();
+    });
+  }
+  $('drift-reclassify').addEventListener('click', classifyDrift);
+  $('drift-assign').addEventListener('click', () => {
+    const from = driftNumber('drift-assign-from');
+    const to = driftNumber('drift-assign-to') ?? from;
+    if (from === null) return;
+    const cls = $('drift-assign-class').value;
+    driftFrames().forEach((f, i) => {
+      if (f.frame >= Math.min(from, to) && f.frame <= Math.max(from, to) && drift.spectra[i]) drift.classes[i] = cls;
+    });
+    runDriftAnalysis();
+  });
+  $('drift-run').addEventListener('click', runDriftExtract);
+  $('drift-save').addEventListener('click', () => {
+    const r = drift.result;
+    if (!r) return;
+    const h = drift.record.parsed.header;
+    const source = h.name || baseName(drift.record.name);
+    const info = {
+      source,
+      header: '# ' + h.text,
+      t0: h.t0,
+      declination: driftNumber('drift-dec'),
+      rate: driftRate(),
+      slitArcsec: driftOptions().slitArcsec,
+      frames: driftFrames().map((f, i) => ({
+        frame: f.frame,
+        name: f.name,
+        tMidS: f.tMidS,
+        dtPrevS: f.dtPrevS,
+        x: drift.x[i],
+        intensity: drift.values[i],
+        cls: drift.classes[i] || 'excluded',
+      })),
+    };
+    download(source + '_drift.csv', driftLib.toCsv(r, info), 'text/csv');
+  });
+  redrawers.drift = () => {
+    driftSeriesChart.redraw();
+    driftRatioChart.redraw();
+  };
+
   // ---------------------------------------------------------------- サンプルデータ
 
   function demoSensitivityCsv() {
@@ -1111,6 +1687,8 @@
     refreshGraph();
     csvChart.redraw();
     if (solarResult) runSolar();
+    refreshDrift();
+    renderDriftResult();
   }
 
   $('lang-btn').addEventListener('click', () => window.I18n.setLang(window.I18n.getLang() === 'ja' ? 'en' : 'ja'));
@@ -1120,7 +1698,7 @@
   function applyTheme(theme) {
     if (theme) document.documentElement.dataset.theme = theme;
     [darkViewer, calibViewer, csvViewer].forEach((v) => v.redraw());
-    [csvChart, graphChart, solarChart].forEach((c) => c.redraw());
+    [csvChart, graphChart, solarChart, driftSeriesChart, driftRatioChart].forEach((c) => c.redraw());
   }
   $('theme-btn').addEventListener('click', () => {
     const current =
